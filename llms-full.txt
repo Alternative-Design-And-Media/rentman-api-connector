@@ -43,8 +43,26 @@ interface RentmanClientOptions {
   token: string | (() => string | Promise<string>);
   baseUrl?: string; // default: https://api.rentman.net
   fetch?: typeof globalThis.fetch;
+  retry?: RetryOptions; // omitted = no retries
+}
+
+interface RetryOptions {
+  attempts?: number;    // max number of RETRIES (total calls = attempts + 1); 0 disables; default 3
+  baseDelayMs?: number; // default 500
+  maxDelayMs?: number;  // cap for a single wait; default 30000
 }
 ```
+
+Retry behavior (only when `retry` is set):
+
+- Reads (`GET`, including cursor pages followed via `next_page_url`) retry on `429`, `503`, `504` and network errors (fetch rejects).
+- Writes (`POST`, `PUT`, `PATCH`, `DELETE`) retry **only on `429`** — after `503`/`504`/network errors the write may already have been applied, so it is not repeated.
+- Never retried: `400`, `401`, `403`, `404`, `409`, `422`, `500` and other statuses.
+- Delay before retry `i` (0-based): `baseDelayMs * 2^i + Math.random() * baseDelayMs`. On `429` a valid `Retry-After` (whole seconds or HTTP-date) raises the floor (jitter kept); malformed values are ignored; `Retry-After` on `503`/`504` is ignored.
+- `maxDelayMs` caps every wait; a `429` whose `Retry-After` exceeds it is thrown immediately.
+- A token factory is called again for every attempt.
+- When retries are exhausted: `RentmanApiError` with the last status/body, or the original network error.
+- Invalid `attempts` / `baseDelayMs` / `maxDelayMs` values make `createRentmanClient` throw `RangeError`.
 
 Usage:
 

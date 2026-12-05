@@ -41,9 +41,12 @@ import { createRentmanClient } from '@alternative-design-and-media/rentman-api-c
 
 const rentman = createRentmanClient({
   token: process.env.RENTMAN_TOKEN!,
-  // optional: baseUrl, fetch
+  // optional: baseUrl, fetch, retry
 });
 ```
+
+Optional retry (off by default): `retry: { attempts?: number /* default 3 */, baseDelayMs?: number /* default 500 */, maxDelayMs?: number /* default 30000 */ }`.
+Reads (GET) retry on 429/503/504/network errors; writes (POST/PUT/PATCH/DELETE) retry on 429 only.
 
 `token` supports either:
 - a static string JWT
