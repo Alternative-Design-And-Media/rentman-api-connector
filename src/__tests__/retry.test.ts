@@ -364,3 +364,19 @@ describe('retry option (issue #20)', () => {
     });
   });
 });
+
+describe('retry option validation (issue #20)', () => {
+  it.each([
+    { attempts: -1 },
+    { attempts: 1.5 },
+    { attempts: Number.NaN },
+    { baseDelayMs: -1 },
+    { baseDelayMs: Number.POSITIVE_INFINITY },
+  ])('rejects invalid retry options %o with a RangeError', (retry) => {
+    expect(() => createRentmanClient({ token: 't', retry })).toThrow(RangeError);
+  });
+
+  it('accepts attempts: 0 and baseDelayMs: 0', () => {
+    expect(() => createRentmanClient({ token: 't', retry: { attempts: 0, baseDelayMs: 0 } })).not.toThrow();
+  });
+});

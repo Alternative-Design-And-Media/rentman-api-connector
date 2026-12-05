@@ -238,9 +238,12 @@ import { createRentmanClient } from '${pkg.name}';
 
 const rentman = createRentmanClient({
   token: process.env.RENTMAN_TOKEN!,
-  // optional: baseUrl, fetch
+  // optional: baseUrl, fetch, retry
 });
 \`\`\`
+
+Optional retry (off by default): \`retry: { attempts?: number /* default 3 */, baseDelayMs?: number /* default 500 */ }\`.
+Reads (GET) retry on 429/503/504/network errors; writes (POST/PUT/PATCH/DELETE) retry on 429 only.
 
 \`token\` supports either:
 - a static string JWT
@@ -538,8 +541,23 @@ interface RentmanClientOptions {
   token: string | (() => string | Promise<string>);
   baseUrl?: string; // default: https://api.rentman.net
   fetch?: typeof globalThis.fetch;
+  retry?: RetryOptions; // omitted = no retries
+}
+
+interface RetryOptions {
+  attempts?: number;    // max number of RETRIES (total calls = attempts + 1); 0 disables; default 3
+  baseDelayMs?: number; // default 500
 }
 \`\`\`
+
+Retry behavior (only when \`retry\` is set):
+
+- Reads (\`GET\`, including cursor pages followed via \`next_page_url\`) retry on \`429\`, \`503\`, \`504\` and network errors (fetch rejects).
+- Writes (\`POST\`, \`PUT\`, \`PATCH\`, \`DELETE\`) retry **only on \`429\`** — after \`503\`/\`504\`/network errors the write may already have been applied, so it is not repeated.
+- Never retried: \`400\`, \`401\`, \`403\`, \`404\`, \`409\`, \`422\`, \`500\` and other statuses.
+- Delay before retry \`i\` (0-based): \`baseDelayMs * 2^i + Math.random() * baseDelayMs\`; a valid \`Retry-After\` header (seconds or HTTP-date) replaces it.
+- When retries are exhausted: \`RentmanApiError\` with the last status/body, or the original network error.
+- Invalid \`attempts\` / \`baseDelayMs\` values make \`createRentmanClient\` throw \`RangeError\`.
 
 Usage:
 

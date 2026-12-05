@@ -5,6 +5,15 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Opt-in automatic retry ([#20](https://github.com/Alternative-Design-And-Media/rentman-api-connector/issues/20)): `createRentmanClient({ retry: { attempts?, baseDelayMs? } })` with the new exported `RetryOptions` type (defaults when `retry` is given: `attempts: 3`, `baseDelayMs: 500`; `attempts` counts **retries**, so at most `attempts + 1` calls; `0` disables). **Without `retry` nothing changes** — no request is ever repeated.
+  - Reads (`GET`, including the cursor pages `listAll()` / `scanAll()` follow via `next_page_url`) are retried on `429`, `503`, `504` and network errors.
+  - Writes (`POST`, `PUT`, `PATCH`, `DELETE`) are retried **only on `429`**: after a `503`, `504` or network error the write may already have been applied, so repeating it could duplicate it.
+  - Never retried: `400`, `401`, `403`, `404`, `409`, `422`, `500` and every other status.
+  - Delay before retry `i`: `baseDelayMs * 2^i + Math.random() * baseDelayMs`; a valid `Retry-After` header (delta-seconds or HTTP-date) replaces it.
+  - When the retries run out the last failure is thrown unchanged: `RentmanApiError` with the last status and body, or the original network error.
+  - Invalid `attempts` (negative / non-integer) or `baseDelayMs` (negative / non-finite) make `createRentmanClient` throw a `RangeError`.
+
 ### Security / Maintenance
 Development tooling and CI configuration only — nothing here needs an npm
 release of its own. **The shipped bundle is unaffected:** `dist/index.js`,

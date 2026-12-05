@@ -148,6 +148,94 @@ export interface RentmanClientOptions {
   baseUrl?: string;
   /** Custom `fetch` implementation (defaults to the global `fetch`). */
   fetch?: typeof globalThis.fetch;
+  /**
+   * Opt-in automatic retry for transient failures. Omit it to keep the default
+   * behaviour: no retries at all. See {@link RetryOptions} for what is retried.
+   */
+  retry?: RetryOptions;
+}
+
+/**
+ * Retry settings for {@link RentmanClientOptions.retry}.
+ *
+ * What is retried:
+ * - **Reads** (`GET`, including cursor pages fetched via `next_page_url`):
+ *   `429`, `503`, `504` and network errors (the `fetch` call rejects).
+ * - **Writes** (`POST`, `PUT`, `PATCH`, `DELETE`): **only `429`**. After a `503`,
+ *   `504` or a network error the write may already have been applied by Rentman,
+ *   so repeating it could duplicate it. Those errors are thrown immediately.
+ * - Any other status (`400`, `401`, `403`, `404`, `409`, `422`, `500`, …) is never retried.
+ *
+ * Delay before retry number `i` (0-based): `baseDelayMs * 2^i + Math.random() * baseDelayMs`.
+ * When the response carries a valid `Retry-After` header (delta-seconds or HTTP-date),
+ * that wait is used instead.
+ *
+ * When the retries are exhausted the last failure is thrown as usual:
+ * `RentmanApiError` (with the last status and body) for HTTP errors, the original
+ * error for network failures.
+ */
+export interface RetryOptions {
+  /**
+   * Maximum number of **retries** (not total calls): a request is sent at most
+   * `attempts + 1` times. `0` disables retrying. Must be a non-negative integer.
+   * Default: `3`.
+   */
+  attempts?: number;
+  /** Base delay in milliseconds for the exponential backoff. Must be a non-negative finite number. Default: `500`. */
+  baseDelayMs?: number;
+}
+
+const DEFAULT_RETRY_ATTEMPTS = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+
+/** Statuses that are safe to retry for reads. Writes only retry `429`. */
+const RETRYABLE_READ_STATUSES: ReadonlySet<number> = new Set([429, 503, 504]);
+
+interface ResolvedRetryOptions {
+  attempts: number;
+  baseDelayMs: number;
+}
+
+function resolveRetryOptions(retry: RetryOptions | undefined): ResolvedRetryOptions {
+  if (retry === undefined) return { attempts: 0, baseDelayMs: 0 };
+  const attempts = retry.attempts ?? DEFAULT_RETRY_ATTEMPTS;
+  const baseDelayMs = retry.baseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  if (!Number.isInteger(attempts) || attempts < 0) {
+    throw new RangeError(`retry.attempts must be a non-negative integer, got ${String(attempts)}`);
+  }
+  if (!Number.isFinite(baseDelayMs) || baseDelayMs < 0) {
+    throw new RangeError(`retry.baseDelayMs must be a non-negative finite number, got ${String(baseDelayMs)}`);
+  }
+  return { attempts, baseDelayMs };
+}
+
+/** Reads (`GET` / `HEAD`) may be retried on any transient failure; everything else only on `429`. */
+function isReadMethod(method: string): boolean {
+  return method === 'GET' || method === 'HEAD';
+}
+
+/**
+ * Parses a `Retry-After` header value into milliseconds.
+ * Accepts delta-seconds (`"120"`) and HTTP-date forms; returns `null` when the
+ * value is missing or invalid so the caller can fall back to the backoff formula.
+ */
+function parseRetryAfterMs(value: string | null, now: number): number | null {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (trimmed === '') return null;
+  // Digits only: delta-seconds. Checked first because Date.parse('2') would read it as a year.
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const at = Date.parse(trimmed);
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, at - now);
+}
+
+function backoffDelayMs(baseDelayMs: number, retryIndex: number): number {
+  return baseDelayMs * 2 ** retryIndex + Math.random() * baseDelayMs;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
 export interface ScanOptions {
@@ -478,6 +566,7 @@ function toTags(value: unknown): string[] {
 export class RentmanClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly retry: ResolvedRetryOptions;
 
   readonly projects: ProjectsResourceApi;
   readonly subProjects: SubProjectsResourceApi;
@@ -547,6 +636,7 @@ export class RentmanClient {
     }
     this.baseUrl = normalizedBaseUrl;
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.retry = resolveRetryOptions(opts.retry);
 
     const projectsApi = this.createResourceApi<RentmanProject>(ENDPOINTS.projects);
     this.projects = {
@@ -1223,32 +1313,58 @@ export class RentmanClient {
     token: string,
     init: RequestInit = {},
   ): Promise<T> {
-    const res = await this.fetchImpl(url, {
+    const requestInit: RequestInit = {
       ...init,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
         ...(init.headers ?? {}),
       },
-    });
+    };
+    const method = (init.method ?? 'GET').toUpperCase();
+    const isRead = isReadMethod(method);
+    const { attempts, baseDelayMs } = this.retry;
 
-    if (!res.ok) {
-      // Read the body exactly once via text() to avoid "Body has already been
-      // used" in edge runtimes (Cloudflare Workers) where consuming the stream
-      // via json() — even if it throws — prevents a second read via text().
-      let bodyText: string;
-      try { bodyText = await res.text(); } catch { bodyText = '<failed to read body>'; }
-      let body: unknown;
-      try { body = JSON.parse(bodyText); } catch { body = bodyText; }
-      throw new RentmanApiError(
-        `Rentman API ${init.method ?? 'GET'} ${requestLabel} → ${res.status} ${res.statusText}`,
-        res.status,
-        body,
-      );
+    for (let retryIndex = 0; ; retryIndex += 1) {
+      const canRetry = retryIndex < attempts;
+
+      let res: Response;
+      try {
+        res = await this.fetchImpl(url, requestInit);
+      } catch (err) {
+        // A network failure on a write may have reached Rentman already — never repeat it.
+        if (!canRetry || !isRead) throw err;
+        await sleep(backoffDelayMs(baseDelayMs, retryIndex));
+        continue;
+      }
+
+      if (!res.ok) {
+        // Read the body exactly once via text() to avoid "Body has already been
+        // used" in edge runtimes (Cloudflare Workers) where consuming the stream
+        // via json() — even if it throws — prevents a second read via text().
+        // Reading it also releases the connection before a retry.
+        let bodyText: string;
+        try { bodyText = await res.text(); } catch { bodyText = '<failed to read body>'; }
+
+        const retryable = isRead ? RETRYABLE_READ_STATUSES.has(res.status) : res.status === 429;
+        if (canRetry && retryable) {
+          const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'), Date.now());
+          await sleep(retryAfterMs ?? backoffDelayMs(baseDelayMs, retryIndex));
+          continue;
+        }
+
+        let body: unknown;
+        try { body = JSON.parse(bodyText); } catch { body = bodyText; }
+        throw new RentmanApiError(
+          `Rentman API ${init.method ?? 'GET'} ${requestLabel} → ${res.status} ${res.statusText}`,
+          res.status,
+          body,
+        );
+      }
+
+      if (res.status === 204) return undefined as T;
+      return res.json() as Promise<T>;
     }
-
-    if (res.status === 204) return undefined as T;
-    return res.json() as Promise<T>;
   }
 
   // -------------------------------------------------------------------------
@@ -1733,8 +1849,9 @@ export function normalizeEquipmentItem<TCustom = DefaultCustomFields>(
 /**
  * Create a pre-configured `RentmanClient` instance.
  *
- * @param opts - Client options with JWT token (or token factory), optional base URL, and optional custom `fetch`.
+ * @param opts - Client options with JWT token (or token factory), optional base URL, optional custom `fetch`, and optional `retry` settings.
  * @returns A reusable `RentmanClient` configured for the Rentman REST API.
+ * @throws {RangeError} When `opts.retry` holds an invalid `attempts` or `baseDelayMs` value.
  * @throws {TypeError} May propagate runtime fetch errors from the environment when requests are made.
  *
  * @example
