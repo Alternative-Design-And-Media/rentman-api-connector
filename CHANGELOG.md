@@ -5,18 +5,25 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+---
+
+## [2.7.0] — 2026-12-05
+
 ### Added
-- Opt-in automatic retry ([#20](https://github.com/Alternative-Design-And-Media/rentman-api-connector/issues/20)): `createRentmanClient({ retry: { attempts?, baseDelayMs? } })` with the new exported `RetryOptions` type (defaults when `retry` is given: `attempts: 3`, `baseDelayMs: 500`; `attempts` counts **retries**, so at most `attempts + 1` calls; `0` disables). **Without `retry` nothing changes** — no request is ever repeated.
+- Opt-in automatic retry ([#20](https://github.com/Alternative-Design-And-Media/rentman-api-connector/issues/20)): `createRentmanClient({ retry: { attempts?, baseDelayMs?, maxDelayMs? } })` with the new exported `RetryOptions` type (defaults when `retry` is given: `attempts: 3`, `baseDelayMs: 500`, `maxDelayMs: 30000`; `attempts` counts **retries**, so at most `attempts + 1` calls; `0` disables). **Without `retry` nothing changes** — no request is ever repeated.
   - Reads (`GET`, including the cursor pages `listAll()` / `scanAll()` follow via `next_page_url`) are retried on `429`, `503`, `504` and network errors.
   - Writes (`POST`, `PUT`, `PATCH`, `DELETE`) are retried **only on `429`**: after a `503`, `504` or network error the write may already have been applied, so repeating it could duplicate it.
   - Never retried: `400`, `401`, `403`, `404`, `409`, `422`, `500` and every other status.
-  - Delay before retry `i`: `baseDelayMs * 2^i + Math.random() * baseDelayMs`; a valid `Retry-After` header (delta-seconds or HTTP-date) replaces it.
+  - Delay before retry `i`: `baseDelayMs * 2^i + Math.random() * baseDelayMs`. On a `429` a valid `Retry-After` (whole delta-seconds or HTTP-date) raises the floor: `max(retryAfter, baseDelayMs * 2^i) + Math.random() * baseDelayMs`, so the jitter is kept. Malformed values (`1.5`, `-1`, `+5`, merged `10, 20`) are ignored. `Retry-After` on `503` / `504` is ignored.
+  - `maxDelayMs` caps every wait; a `429` whose `Retry-After` exceeds it is thrown at once (fail fast, e.g. daily quota) instead of blocking.
+  - A token factory is called again for every attempt, so a token rotated during the wait is used.
+  - `retry: null` (untyped JS config) means no retry.
   - When the retries run out the last failure is thrown unchanged: `RentmanApiError` with the last status and body, or the original network error.
-  - Invalid `attempts` (negative / non-integer) or `baseDelayMs` (negative / non-finite) make `createRentmanClient` throw a `RangeError`.
+  - Invalid `attempts` (negative / non-integer), `baseDelayMs` (negative / non-finite) or `maxDelayMs` (negative / non-finite / above `2147483647`) make `createRentmanClient` throw a `RangeError`.
 
 ### Security / Maintenance
-Development tooling and CI configuration only — nothing here needs an npm
-release of its own. **The shipped bundle is unaffected:** `dist/index.js`,
+Development tooling and CI configuration only, released together with 2.7.0.
+**On their own these items leave the shipped bundle unaffected:** `dist/index.js`,
 `dist/index.mjs`, `dist/index.d.ts`, `dist/index.d.mts` and
 `dist/scripts/generate-custom-fields.js` build byte-for-byte identical to the
 2.6.0 build — verified by building both from a clean `npm ci` and diffing the

@@ -21,7 +21,7 @@ v2.3.0
 - ✅ Token normalization helper (`normalizeToken`) — accepts bare JWTs and `"Bearer ..."` tokens
 - ✅ Edge-runtime compatible — uses native `fetch` only (Node.js 18+, Cloudflare Workers)
 - ✅ Token rotation via callback — no need to recreate the client on token refresh
-- ✅ Opt-in retry with exponential backoff + jitter for `429` / `503` / `504` / network errors (writes: `429` only), honouring `Retry-After`
+- ✅ Opt-in retry with exponential backoff + jitter for `429` / `503` / `504` / network errors (writes: `429` only), honouring `Retry-After` on `429` with an upper bound
 - ✅ Kit/set content via `rentman.equipment.listSetContents()` (+ helper alias `listEquipmentSetContents`)
 - ✅ Equipment field normalizer (`normalizeEquipmentItem`) for mixed OAS/legacy payloads
 - ✅ Typed custom fields — narrow `custom_<number>` keys per entity at compile time
@@ -518,18 +518,20 @@ instead of throwing on the first `429`. Without `retry` nothing is ever repeated
 ```ts
 const rentman = createRentmanClient({
   token: process.env.RENTMAN_TOKEN!,
-  retry: { attempts: 3, baseDelayMs: 500 }, // both optional; these are the defaults
+  retry: { attempts: 3, baseDelayMs: 500, maxDelayMs: 30_000 }, // all optional; these are the defaults
 });
 ```
 
 - `attempts` is the number of **retries**, so a request is sent at most `attempts + 1` times. `0` disables retrying.
 - Delay before retry `i` (0-based): `baseDelayMs * 2^i + Math.random() * baseDelayMs` — roughly 500 → 1000 → 2000 ms plus jitter with the defaults.
-- A valid `Retry-After` header (seconds or HTTP-date) replaces that delay.
+- On a `429`, a valid `Retry-After` header (whole seconds or HTTP-date) sets the minimum wait; the jitter is still added on top, so requests rate-limited together do not all retry at the same instant. Malformed values (`1.5`, `-1`, two merged headers such as `10, 20`) are ignored and the formula above applies. `Retry-After` on `503` / `504` is ignored.
+- `maxDelayMs` caps every single wait. When a `429`'s `Retry-After` asks for more than `maxDelayMs` (for example once the daily quota is used up), the `RentmanApiError` is thrown at once instead of blocking the caller for minutes or hours.
+- A token factory (`token: () => …`) is called again for every attempt, so a token rotated during the wait is picked up.
 - **Reads** (`GET`, including the cursor pages `listAll()` follows) are retried on `429`, `503`, `504` and network errors.
 - **Writes** (`POST`, `PUT`, `PATCH`, `DELETE`) are retried **only on `429`**. After a `503`, `504` or network error the write may already have been applied, so it is thrown immediately rather than risk a duplicate.
 - Other statuses (`400`, `401`, `403`, `404`, `409`, `422`, `500`, …) are never retried.
 - Once the retries run out, the last failure is thrown as usual: `RentmanApiError` with the last status and body, or the original network error.
-- Invalid values (negative or non-integer `attempts`, negative or non-finite `baseDelayMs`) make `createRentmanClient` throw a `RangeError`.
+- Invalid values (negative or non-integer `attempts`, negative or non-finite `baseDelayMs`, `maxDelayMs` that is negative, non-finite or above `2147483647`) make `createRentmanClient` throw a `RangeError`.
 
 ---
 
@@ -829,7 +831,7 @@ console.log(folderNames.get('/folders/116')); // "Lighting"
 | `token` | `string \| () => string \| Promise<string>` | ✅ | JWT token or async factory. Using a function enables zero-downtime token rotation. |
 | `baseUrl` | `string` | — | Override the API base URL (default: `https://api.rentman.net`). Useful for testing. |
 | `fetch` | `typeof fetch` | — | Custom fetch implementation. Defaults to `globalThis.fetch`. |
-| `retry` | `RetryOptions` (`{ attempts?: number; baseDelayMs?: number }`) | — | Opt-in retry (defaults when given: `attempts: 3`, `baseDelayMs: 500`). Reads retry on `429`/`503`/`504`/network errors, writes on `429` only. Omitted: no retries. See [Retry on rate limits and transient errors](#retry-on-rate-limits-and-transient-errors-opt-in). |
+| `retry` | `RetryOptions` (`{ attempts?: number; baseDelayMs?: number; maxDelayMs?: number }`) | — | Opt-in retry (defaults when given: `attempts: 3`, `baseDelayMs: 500`, `maxDelayMs: 30000`). Reads retry on `429`/`503`/`504`/network errors, writes on `429` only. Omitted: no retries. See [Retry on rate limits and transient errors](#retry-on-rate-limits-and-transient-errors-opt-in). |
 
 Static `token` values may be provided either as a bare JWT or as a `"Bearer ..."` string. The client normalizes the prefix internally.
 

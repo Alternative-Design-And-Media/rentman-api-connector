@@ -167,8 +167,14 @@ export interface RentmanClientOptions {
  * - Any other status (`400`, `401`, `403`, `404`, `409`, `422`, `500`, …) is never retried.
  *
  * Delay before retry number `i` (0-based): `baseDelayMs * 2^i + Math.random() * baseDelayMs`.
- * When the response carries a valid `Retry-After` header (delta-seconds or HTTP-date),
- * that wait is used instead.
+ * When a `429` response carries a valid `Retry-After` header (delta-seconds or HTTP-date),
+ * the client waits at least that long: `max(retryAfter, baseDelayMs * 2^i) + Math.random() * baseDelayMs`,
+ * so parallel requests that were rate-limited together do not all retry at the same instant.
+ * `Retry-After` on `503` / `504` is ignored (those use the backoff formula).
+ *
+ * No single wait exceeds `maxDelayMs`. When a `429` asks for a longer wait than
+ * `maxDelayMs` (e.g. the daily quota is used up), the `RentmanApiError` is thrown
+ * immediately instead of blocking the caller.
  *
  * When the retries are exhausted the last failure is thrown as usual:
  * `RentmanApiError` (with the last status and body) for HTTP errors, the original
@@ -183,10 +189,20 @@ export interface RetryOptions {
   attempts?: number;
   /** Base delay in milliseconds for the exponential backoff. Must be a non-negative finite number. Default: `500`. */
   baseDelayMs?: number;
+  /**
+   * Upper bound in milliseconds for a single wait between two attempts. A `429`
+   * whose `Retry-After` asks for more than this is not retried: its
+   * `RentmanApiError` is thrown at once. Must be a non-negative finite number no
+   * larger than `2147483647` (the `setTimeout` limit). Default: `30000`.
+   */
+  maxDelayMs?: number;
 }
 
 const DEFAULT_RETRY_ATTEMPTS = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+const DEFAULT_RETRY_MAX_DELAY_MS = 30_000;
+/** Largest delay `setTimeout` honours; larger values fire after ~1 ms in Node.js. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /** Statuses that are safe to retry for reads. Writes only retry `429`. */
 const RETRYABLE_READ_STATUSES: ReadonlySet<number> = new Set([429, 503, 504]);
@@ -194,19 +210,27 @@ const RETRYABLE_READ_STATUSES: ReadonlySet<number> = new Set([429, 503, 504]);
 interface ResolvedRetryOptions {
   attempts: number;
   baseDelayMs: number;
+  maxDelayMs: number;
 }
 
-function resolveRetryOptions(retry: RetryOptions | undefined): ResolvedRetryOptions {
-  if (retry === undefined) return { attempts: 0, baseDelayMs: 0 };
+function resolveRetryOptions(retry: RetryOptions | null | undefined): ResolvedRetryOptions {
+  // `null` can only arrive from untyped JS config; treat it like "no retry".
+  if (retry == null) return { attempts: 0, baseDelayMs: 0, maxDelayMs: 0 };
   const attempts = retry.attempts ?? DEFAULT_RETRY_ATTEMPTS;
   const baseDelayMs = retry.baseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const maxDelayMs = retry.maxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
   if (!Number.isInteger(attempts) || attempts < 0) {
     throw new RangeError(`retry.attempts must be a non-negative integer, got ${String(attempts)}`);
   }
   if (!Number.isFinite(baseDelayMs) || baseDelayMs < 0) {
     throw new RangeError(`retry.baseDelayMs must be a non-negative finite number, got ${String(baseDelayMs)}`);
   }
-  return { attempts, baseDelayMs };
+  if (!Number.isFinite(maxDelayMs) || maxDelayMs < 0 || maxDelayMs > MAX_TIMER_DELAY_MS) {
+    throw new RangeError(
+      `retry.maxDelayMs must be a non-negative finite number no larger than ${MAX_TIMER_DELAY_MS}, got ${String(maxDelayMs)}`,
+    );
+  }
+  return { attempts, baseDelayMs, maxDelayMs };
 }
 
 /** Reads (`GET` / `HEAD`) may be retried on any transient failure; everything else only on `429`. */
@@ -225,13 +249,27 @@ function parseRetryAfterMs(value: string | null, now: number): number | null {
   if (trimmed === '') return null;
   // Digits only: delta-seconds. Checked first because Date.parse('2') would read it as a year.
   if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  // An HTTP-date always names the weekday / month. Without a letter it is not a
+  // date: V8's lenient Date.parse would read '1.5', '-1', '+5' or a merged
+  // '10, 20' header as a year around 2000 and turn it into a 0 ms wait.
+  if (!/[A-Za-z]/.test(trimmed)) return null;
   const at = Date.parse(trimmed);
   if (Number.isNaN(at)) return null;
   return Math.max(0, at - now);
 }
 
-function backoffDelayMs(baseDelayMs: number, retryIndex: number): number {
-  return baseDelayMs * 2 ** retryIndex + Math.random() * baseDelayMs;
+/**
+ * Delay before retry `retryIndex`: exponential backoff plus jitter. A server
+ * `Retry-After` raises the floor but keeps the jitter, so requests rate-limited
+ * together spread out. Never more than `maxDelayMs`.
+ */
+function retryDelayMs(
+  { baseDelayMs, maxDelayMs }: ResolvedRetryOptions,
+  retryIndex: number,
+  retryAfterMs: number | null = null,
+): number {
+  const floor = Math.max(retryAfterMs ?? 0, baseDelayMs * 2 ** retryIndex);
+  return Math.min(floor + Math.random() * baseDelayMs, maxDelayMs);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1282,13 +1320,11 @@ export class RentmanClient {
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const token = await this.resolveToken();
-    return this.performRequest<T>(`${this.baseUrl}${path}`, path, token, init);
+    return this.performRequest<T>(`${this.baseUrl}${path}`, path, init);
   }
 
   /** @internal */
   public async requestAbsolute<T>(url: string): Promise<T> {
-    const token = await this.resolveToken();
     let resolvedUrl: string;
     if (/^(?:https?:)?\/\//i.test(url)) {
       // Absolute URL: rebase path+search onto this.baseUrl to honour any configured
@@ -1304,29 +1340,31 @@ export class RentmanClient {
     } else {
       resolvedUrl = `${this.baseUrl}/${url}`;
     }
-    return this.performRequest<T>(resolvedUrl, url, token);
+    return this.performRequest<T>(resolvedUrl, url);
   }
 
   private async performRequest<T>(
     url: string,
     requestLabel: string,
-    token: string,
     init: RequestInit = {},
   ): Promise<T> {
-    const requestInit: RequestInit = {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-        ...(init.headers ?? {}),
-      },
-    };
     const method = (init.method ?? 'GET').toUpperCase();
     const isRead = isReadMethod(method);
-    const { attempts, baseDelayMs } = this.retry;
+    const { attempts, maxDelayMs } = this.retry;
 
     for (let retryIndex = 0; ; retryIndex += 1) {
       const canRetry = retryIndex < attempts;
+      // Resolved per attempt: a token factory may rotate the token during a
+      // long wait, and Rentman only accepts the most recently generated one.
+      const token = await this.resolveToken();
+      const requestInit: RequestInit = {
+        ...init,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(init.headers ?? {}),
+        },
+      };
 
       let res: Response;
       try {
@@ -1334,7 +1372,7 @@ export class RentmanClient {
       } catch (err) {
         // A network failure on a write may have reached Rentman already — never repeat it.
         if (!canRetry || !isRead) throw err;
-        await sleep(backoffDelayMs(baseDelayMs, retryIndex));
+        await sleep(retryDelayMs(this.retry, retryIndex));
         continue;
       }
 
@@ -1348,9 +1386,16 @@ export class RentmanClient {
 
         const retryable = isRead ? RETRYABLE_READ_STATUSES.has(res.status) : res.status === 429;
         if (canRetry && retryable) {
-          const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'), Date.now());
-          await sleep(retryAfterMs ?? backoffDelayMs(baseDelayMs, retryIndex));
-          continue;
+          // Retry-After is honoured on 429 only; 503 / 504 use the backoff formula.
+          const retryAfterMs = res.status === 429
+            ? parseRetryAfterMs(res.headers.get('Retry-After'), Date.now())
+            : null;
+          // The server asks for a longer pause than the caller allows: fail fast
+          // with the 429 instead of blocking (e.g. the daily quota is used up).
+          if (retryAfterMs === null || retryAfterMs <= maxDelayMs) {
+            await sleep(retryDelayMs(this.retry, retryIndex, retryAfterMs));
+            continue;
+          }
         }
 
         let body: unknown;

@@ -380,3 +380,215 @@ describe('retry option validation (issue #20)', () => {
     expect(() => createRentmanClient({ token: 't', retry: { attempts: 0, baseDelayMs: 0 } })).not.toThrow();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Review follow-ups (PR for issue #20): Retry-After parsing, upper bound,
+// jitter on top of Retry-After, write 429 + Retry-After, per-attempt token.
+// ---------------------------------------------------------------------------
+
+describe('retry review follow-ups (issue #20)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** Asserts that the 2nd fetch call goes out exactly at `atMs` (not 1 ms earlier). */
+  async function expectSecondCallAt(fetchMock: FetchMock, atMs: number) {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    if (atMs > 0) {
+      await vi.advanceTimersByTimeAsync(atMs - 1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  }
+
+  describe('malformed Retry-After falls back to the backoff (no 0 ms retry)', () => {
+    it.each(['1.5', '-1', '+5', '1,5', '10, 20', '  '])('Retry-After %j → backoff delay', async (value) => {
+      const fetchMock = sequenceFetch(jsonResponse(429, {}, { 'Retry-After': value }), jsonResponse(200, okList));
+      const p = settle(client(fetchMock, { attempts: 1, baseDelayMs: 100 }).equipment.list());
+      await expectSecondCallAt(fetchMock, 100);
+      expect(await p).toEqual({ ok: true, value: okList });
+    });
+
+    it('two Retry-After headers merged by Headers.get ("10, 20") fall back to the backoff', async () => {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      headers.append('Retry-After', '10');
+      headers.append('Retry-After', '20');
+      const merged = new Response('{}', { status: 429, statusText: '429', headers });
+      expect(merged.headers.get('Retry-After')).toBe('10, 20');
+      const fetchMock = sequenceFetch(merged, jsonResponse(200, okList));
+      const p = settle(client(fetchMock, { attempts: 1, baseDelayMs: 100 }).equipment.list());
+      await expectSecondCallAt(fetchMock, 100);
+      expect(await p).toEqual({ ok: true, value: okList });
+    });
+  });
+
+  describe('Retry-After is honoured on 429 only', () => {
+    it.each([503, 504])('a GET %i with Retry-After: 3600 uses the backoff, not a one-hour wait', async (status) => {
+      const fetchMock = sequenceFetch(jsonResponse(status, {}, { 'Retry-After': '3600' }), jsonResponse(200, okList));
+      const p = settle(client(fetchMock, { attempts: 1, baseDelayMs: 100 }).equipment.list());
+      await expectSecondCallAt(fetchMock, 100);
+      expect(await p).toEqual({ ok: true, value: okList });
+    });
+
+    it('a 503 that keeps sending Retry-After: 3600 still fails within the backoff budget', async () => {
+      const fetchMock = sequenceFetch(jsonResponse(503, {}, { 'Retry-After': '3600' }));
+      const p = settle(client(fetchMock, {}).equipment.list());
+      // defaults: 500 + 1000 + 2000 ms
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      const res = await p;
+      expect(res.ok).toBe(false);
+      expect(((res as { error: RentmanApiError }).error).status).toBe(503);
+    });
+  });
+
+  describe('upper bound on the wait (maxDelayMs)', () => {
+    it('throws the 429 at once when Retry-After exceeds the default 30 s bound', async () => {
+      const fetchMock = sequenceFetch(jsonResponse(429, { error: 'quota' }, { 'Retry-After': '31' }), jsonResponse(200, okList));
+      const p = settle(client(fetchMock, {}).equipment.list());
+      await vi.advanceTimersByTimeAsync(0);
+      const res = await p;
+      expect(res.ok).toBe(false);
+      expect(((res as { error: RentmanApiError }).error).status).toBe(429);
+      expect(((res as { error: RentmanApiError }).error).body).toEqual({ error: 'quota' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('still waits a Retry-After equal to the bound (30 s by default)', async () => {
+      const fetchMock = sequenceFetch(jsonResponse(429, {}, { 'Retry-After': '30' }), jsonResponse(200, okList));
+      const p = settle(client(fetchMock, {}).equipment.list());
+      await expectSecondCallAt(fetchMock, 30_000);
+      expect(await p).toEqual({ ok: true, value: okList });
+    });
+
+    it('honours a custom maxDelayMs for Retry-After', async () => {
+      const fetchMock = sequenceFetch(jsonResponse(429, {}, { 'Retry-After': '3' }), jsonResponse(200, okList));
+      const res = await runToEnd(client(fetchMock, { attempts: 3, baseDelayMs: 10, maxDelayMs: 2000 }).equipment.list());
+      expect(res.ok).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('throws at once for a far-future HTTP-date instead of overflowing setTimeout', async () => {
+      vi.setSystemTime(new Date('2026-12-05T10:00:00Z'));
+      const farFuture = new Date('2027-12-05T10:00:00Z').toUTCString();
+      const fetchMock = sequenceFetch(jsonResponse(429, {}, { 'Retry-After': farFuture }), jsonResponse(200, okList));
+      const p = settle(client(fetchMock, {}).equipment.list());
+      await vi.advanceTimersByTimeAsync(0);
+      const res = await p;
+      expect(res.ok).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('caps the exponential backoff at maxDelayMs (1000 → 1500 → 1500)', async () => {
+      const fetchMock = sequenceFetch(jsonResponse(503, {}));
+      const p = settle(client(fetchMock, { attempts: 3, baseDelayMs: 1000, maxDelayMs: 1500 }).equipment.list());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1); // t = 2500
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1500); // t = 4000
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect((await p).ok).toBe(false);
+    });
+  });
+
+  describe('jitter and growth with Retry-After', () => {
+    it('adds jitter on top of Retry-After (Math.random = 0.5, base 100 → 1050 ms)', async () => {
+      vi.mocked(Math.random).mockReturnValue(0.5);
+      const fetchMock = sequenceFetch(jsonResponse(429, {}, { 'Retry-After': '1' }), jsonResponse(200, okList));
+      const p = settle(client(fetchMock, { attempts: 1, baseDelayMs: 100 }).equipment.list());
+      await expectSecondCallAt(fetchMock, 1050);
+      expect(await p).toEqual({ ok: true, value: okList });
+    });
+
+    it('Retry-After: 0 does not reset the exponential growth (100 → 200 ms)', async () => {
+      const fetchMock = sequenceFetch(jsonResponse(429, {}, { 'Retry-After': '0' }));
+      const p = settle(client(fetchMock, { attempts: 2, baseDelayMs: 100 }).equipment.list());
+      await expectSecondCallAt(fetchMock, 100);
+      await vi.advanceTimersByTimeAsync(199);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1); // t = 300
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect((await p).ok).toBe(false);
+    });
+  });
+
+  describe('writes honour Retry-After on 429', () => {
+    it('a POST waits the Retry-After seconds before the retry', async () => {
+      const fetchMock = sequenceFetch(jsonResponse(429, {}, { 'Retry-After': '2' }), jsonResponse(200, okItem));
+      const p = settle(client(fetchMock, { attempts: 3, baseDelayMs: 10 }).contacts.create({ displayname: 'A' }));
+      await expectSecondCallAt(fetchMock, 2000);
+      expect(await p).toEqual({ ok: true, value: okItem });
+    });
+  });
+
+  describe('token factory', () => {
+    it('is resolved again for every attempt, so a rotated token is used on the retry', async () => {
+      const tokens = ['t1', 't2'];
+      const factory = vi.fn(() => tokens.shift() ?? 'tx');
+      const fetchMock = sequenceFetch(jsonResponse(429, {}), jsonResponse(200, okList));
+      const c = createRentmanClient({
+        token: factory,
+        baseUrl: 'https://api.test',
+        fetch: fetchMock as unknown as typeof fetch,
+        retry: { attempts: 1, baseDelayMs: 10 },
+      });
+      const res = await runToEnd(c.equipment.list());
+      expect(res).toEqual({ ok: true, value: okList });
+      expect(factory).toHaveBeenCalledTimes(2);
+      const auth = (fetchMock.mock.calls as Array<[string, RequestInit]>).map(
+        ([, init]) => (init.headers as Record<string, string>)['Authorization'],
+      );
+      expect(auth).toEqual(['Bearer t1', 'Bearer t2']);
+    });
+
+    it('is resolved once when no retry happens', async () => {
+      const factory = vi.fn(() => 't1');
+      const fetchMock = sequenceFetch(jsonResponse(200, okList));
+      const c = createRentmanClient({ token: factory, baseUrl: 'https://api.test', fetch: fetchMock as unknown as typeof fetch });
+      await runToEnd(c.equipment.list());
+      expect(factory).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('retry option validation — maxDelayMs and null (issue #20)', () => {
+  it.each([
+    { maxDelayMs: -1 },
+    { maxDelayMs: Number.NaN },
+    { maxDelayMs: Number.POSITIVE_INFINITY },
+    { maxDelayMs: 2_147_483_648 },
+  ])('rejects invalid retry options %o with a RangeError', (retry) => {
+    expect(() => createRentmanClient({ token: 't', retry })).toThrow(RangeError);
+  });
+
+  it('accepts maxDelayMs: 2147483647 (the setTimeout limit)', () => {
+    expect(() => createRentmanClient({ token: 't', retry: { maxDelayMs: 2_147_483_647 } })).not.toThrow();
+  });
+
+  it('treats `retry: null` from untyped config as "no retry" instead of a TypeError', async () => {
+    const fetchMock = sequenceFetch(jsonResponse(429, {}), jsonResponse(200, okList));
+    const opts = {
+      token: 't',
+      baseUrl: 'https://api.test',
+      fetch: fetchMock as unknown as typeof fetch,
+      retry: null,
+    } as unknown as RentmanClientOptions;
+    const c = createRentmanClient(opts);
+    const res = await settle(c.equipment.list());
+    expect(res.ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
