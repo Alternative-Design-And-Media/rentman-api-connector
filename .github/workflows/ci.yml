@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # A job csak checkoutol es lokalisan futtat (typecheck/test/build).
     # Nem ir vissza a repoba, nem kommentel PR-t, nem tolt fel artifactot,
     # ezert a GITHUB_TOKEN-nek eleg az olvasasi jog.
@@ -33,7 +33,7 @@ jobs:
   publish:
     needs: ci
     if: github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # Az npm publish az NPM_TOKEN secrettel authentikal (NODE_AUTH_TOKEN),
     # NEM OIDC/trusted publishing-gel, es provenance sincs bekapcsolva
     # (nincs --provenance flag, nincs publishConfig.provenance, nincs .npmrc),

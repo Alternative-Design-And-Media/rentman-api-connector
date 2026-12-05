@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   check-oas:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     env:
       RENTMAN_OAS_URL: ${{ vars.RENTMAN_OAS_URL || 'https://api.rentman.net/oas.json' }}
     steps:
